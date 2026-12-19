@@ -6,6 +6,12 @@ const WebSocket = require('ws');
 const { ethers } = require('ethers');
 const axios = require('axios');
 const http = require('http');
+const https = require('https');
+const dns = require('dns');
+
+dns.setDefaultResultOrder('ipv4first');
+
+const ipv4HttpsAgent = new https.Agent({ family: 4 });
 
 // ==========================================
 // 1. Configuration & Constants
@@ -635,7 +641,7 @@ async function checkBscSafetyAndLive(candidate) {
 }
 
 // ==========================================
-// 6. Telegram Alerts & Multiplier Tracker
+// 6. Telegram Alerts & Multiplier Tracker (IPv4 Enforced)
 // ==========================================
 async function sendTelegramAlert(candidate, safetyInfo) {
   try {
@@ -684,7 +690,11 @@ async function sendTelegramAlert(candidate, safetyInfo) {
         parse_mode: 'HTML',
         disable_web_page_preview: true,
       },
-      { timeout: 8000 }
+      {
+        timeout: 15000,
+        family: 4,
+        httpsAgent: ipv4HttpsAgent,
+      }
     );
 
     const messageId = response?.data?.result?.message_id || null;
@@ -719,7 +729,11 @@ async function sendMultiplierReply(tracker, multiplier, currentMC) {
         allow_sending_without_reply: true,
         disable_web_page_preview: true,
       },
-      { timeout: 8000 }
+      {
+        timeout: 15000,
+        family: 4,
+        httpsAgent: ipv4HttpsAgent,
+      }
     );
 
     console.log(`🚀 [${tracker.chain.toUpperCase()}] Multiplier sent: $${tracker.symbol} ${multiplier.toFixed(1)}x`);
@@ -809,7 +823,6 @@ async function checkAllMultipliers() {
 function filterAndRankTrendingPairs(pairsMap) {
   const now = Date.now();
 
-  // Sort ALL returned pairs newest-created first before applying 5m-60m age filter
   const newestPairsFirst = [...pairsMap.values()].sort(
     (a, b) => (b.pairCreatedAt || 0) - (a.pairCreatedAt || 0)
   );
@@ -837,7 +850,6 @@ function filterAndRankTrendingPairs(pairsMap) {
     });
   }
 
-  // Pick the strongest token by highest 1h trading volume (volume.h1)
   qualified.sort((a, b) => b.volumeH1 - a.volumeH1 || b.buysH1 - a.buysH1);
   return { qualified, newestPairsFirst };
 }
@@ -1038,7 +1050,7 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting Dual-Chain Backup Sniper (5m-60m | >=$3K liq | >=50 buys | >=$10K vol)...');
+    console.log('🚀 Starting Dual-Chain Backup Sniper (IPv4 enforced | 5m-60m | >=$3K liq | >=50 buys | >=$10K vol)...');
     startMemoryCleanup();
     connectSolanaWss();
     await connectBscWss();

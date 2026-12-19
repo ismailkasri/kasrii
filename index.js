@@ -37,10 +37,12 @@ const GOPLUS_BSC_URL = 'https://api.gopluslabs.io/api/v1/token_security/56';
 const WBNB_LOWER = '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c';
 const SOL_MINT = 'So11111111111111111111111111111111111111112';
 
-// Flexible Backup Trending Filter (10m - 50m)
-const MIN_AGE_MINUTES = 10;
-const MAX_AGE_MINUTES = 50;
-const MIN_LIQUIDITY_USD = 5000;
+// Flexible Backup Trending Filter (5m - 60m)
+const MIN_AGE_MINUTES = 5;
+const MAX_AGE_MINUTES = 60;
+const MIN_LIQUIDITY_USD = 3000;
+const MIN_H1_BUYS = 50;
+const MIN_H1_VOLUME_USD = 10000;
 
 // Strict Alternation & Cooldown Timers
 const CHAIN_COOLDOWN_MS = 20 * 60 * 1000;         // 20 minutes per chain after it posts
@@ -464,7 +466,6 @@ function mergePairsForChain(pairs, targetChain, boostMap, targetMap) {
         sellsH1: Number(pair?.txns?.h1?.sells) || 0,
         pairCreatedAt: Number(pair.pairCreatedAt) || 0,
         boostScore,
-        trendRankScore: volumeH1 + Math.min(25000, boostScore * 50),
       });
     }
   }
@@ -500,9 +501,8 @@ async function fetchTrendingCandidatesForChain(chain, profilesData, boostsData) 
       return true;
     };
 
-    const priorityAddresses = new Map(); // key -> address (from latest profiles & boosts)
+    const priorityAddresses = new Map(); // key -> address
 
-    // 1. Collect newest token profiles first (contains brand-new launches)
     if (Array.isArray(profilesData)) {
       for (const item of profilesData) {
         if (String(item?.chainId || '').toLowerCase() !== chain || !item?.tokenAddress) continue;
@@ -514,7 +514,6 @@ async function fetchTrendingCandidatesForChain(chain, profilesData, boostsData) 
       }
     }
 
-    // 2. Collect latest boosted tokens
     if (Array.isArray(boostsData)) {
       for (const item of boostsData) {
         if (String(item?.chainId || '').toLowerCase() !== chain || !item?.tokenAddress) continue;
@@ -529,12 +528,10 @@ async function fetchTrendingCandidatesForChain(chain, profilesData, boostsData) 
       }
     }
 
-    // 3. Search fresh DEX pairs: q=pumpswap (Solana) or q=four (BSC)
     const searchUrl = chain === 'solana' ? DEXSCREENER_SEARCH_SOL_URL : DEXSCREENER_SEARCH_BSC_URL;
     const searchData = await dexScreenerGet(searchUrl);
     const searchPairs = Array.isArray(searchData?.pairs) ? [...searchData.pairs] : [];
 
-    // Sort search pairs newest-created first before adding to batch/map
     searchPairs.sort((a, b) => (Number(b?.pairCreatedAt) || 0) - (Number(a?.pairCreatedAt) || 0));
     mergePairsForChain(searchPairs, chain, boostMap, pairsMap);
 
@@ -550,7 +547,6 @@ async function fetchTrendingCandidatesForChain(chain, profilesData, boostsData) 
       }
     }
 
-    // 4. Single batched tokens request (up to 30 addresses) to fetch/refresh full pair metrics
     if (batchList.length > 0) {
       const freshBatch = await fetchPairsBatchSingleCall(batchList, chain, boostMap);
       for (const [k, v] of freshBatch.entries()) {
@@ -813,7 +809,7 @@ async function checkAllMultipliers() {
 function filterAndRankTrendingPairs(pairsMap) {
   const now = Date.now();
 
-  // Sort ALL returned pairs by newest created first (b.pairCreatedAt - a.pairCreatedAt) BEFORE applying 10m-50m age filter
+  // Sort ALL returned pairs newest-created first before applying 5m-60m age filter
   const newestPairsFirst = [...pairsMap.values()].sort(
     (a, b) => (b.pairCreatedAt || 0) - (a.pairCreatedAt || 0)
   );
@@ -832,7 +828,8 @@ function filterAndRankTrendingPairs(pairsMap) {
     if (ageMinutes < MIN_AGE_MINUTES || ageMinutes > MAX_AGE_MINUTES) continue;
 
     if (pair.liquidityUsd < MIN_LIQUIDITY_USD) continue;
-    if (pair.buysH1 <= pair.sellsH1 || pair.buysH1 <= 0) continue;
+    if (pair.buysH1 < MIN_H1_BUYS) continue;
+    if (pair.volumeH1 < MIN_H1_VOLUME_USD) continue;
 
     qualified.push({
       ...pair,
@@ -840,8 +837,8 @@ function filterAndRankTrendingPairs(pairsMap) {
     });
   }
 
-  // Among qualified 10m-50m tokens, pick #1 by highest 1h volume & trend rank
-  qualified.sort((a, b) => b.trendRankScore - a.trendRankScore || b.volumeH1 - a.volumeH1);
+  // Pick the strongest token by highest 1h trading volume (volume.h1)
+  qualified.sort((a, b) => b.volumeH1 - a.volumeH1 || b.buysH1 - a.buysH1);
   return { qualified, newestPairsFirst };
 }
 
@@ -856,13 +853,13 @@ async function processChainCycle(chain, profilesData, boostsData) {
       : 'No timestamped pairs';
 
     console.log(
-      `🔎 [${chain.toUpperCase()}] Scanned ${pairsMap.size} pairs: 0 passed 10m-50m filter (${newestAgeInfo}).`
+      `🔎 [${chain.toUpperCase()}] Scanned ${pairsMap.size} pairs: 0 passed 5m-60m filter (${newestAgeInfo}).`
     );
     return false;
   }
 
   console.log(
-    `🎯 [${chain.toUpperCase()}] Found ${qualified.length} trending candidates (10m-50m). Checking #1 safety...`
+    `🎯 [${chain.toUpperCase()}] Found ${qualified.length} qualified candidates (5m-60m). Checking #1 highest volume safety...`
   );
 
   for (const candidate of qualified) {
@@ -930,11 +927,9 @@ async function scanDualChainTrending() {
       return;
     }
 
-    // Fetch newest profiles & boosts once per cycle
     const profilesData = await dexScreenerGet(DEXSCREENER_PROFILES_URL);
     const boostsData = await dexScreenerGet(DEXSCREENER_BOOSTS_URL);
 
-    // Strictly alternate priority order
     const chainOrder = lastAlertChain === 'solana' ? ['bsc', 'solana'] : ['solana', 'bsc'];
 
     for (const chain of chainOrder) {
@@ -962,7 +957,6 @@ function startSchedulers() {
     scanDualChainTrending();
   }, SCAN_INTERVAL_MS);
 
-  // Stagger multiplier tracker by 45s
   setTimeout(() => {
     checkAllMultipliers();
     setInterval(() => {
@@ -1016,6 +1010,7 @@ try {
       JSON.stringify({
         status: 'ok',
         mode: 'Dual-Chain Backup Sniper (Solana + BSC)',
+        filters: `Age ${MIN_AGE_MINUTES}m-${MAX_AGE_MINUTES}m | Liq >=$${MIN_LIQUIDITY_USD} | Buys >=${MIN_H1_BUYS} | Vol >=$${MIN_H1_VOLUME_USD}`,
         solWssConnected: solWsReady,
         bscWssConnected: bscWsReady,
         solLatestSlot,
@@ -1043,7 +1038,7 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting Dual-Chain Backup Sniper (Profiles+Boosts+pumpswap/four | 10m-50m)...');
+    console.log('🚀 Starting Dual-Chain Backup Sniper (5m-60m | >=$3K liq | >=50 buys | >=$10K vol)...');
     startMemoryCleanup();
     connectSolanaWss();
     await connectBscWss();

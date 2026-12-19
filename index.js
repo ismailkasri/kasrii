@@ -26,9 +26,10 @@ const PORT = process.env.PORT || 10000;
 const USER_AGENT = 'Mozilla/5.0 (Dual-Chain-Backup-Sniper)';
 
 // Free APIs
+const DEXSCREENER_PROFILES_URL = 'https://api.dexscreener.com/token-profiles/latest/v1';
 const DEXSCREENER_BOOSTS_URL = 'https://api.dexscreener.com/token-boosts/latest/v1';
-const DEXSCREENER_SEARCH_SOL_URL = 'https://api.dexscreener.com/latest/dex/search?q=pump';
-const DEXSCREENER_SEARCH_BSC_URL = 'https://api.dexscreener.com/latest/dex/search?q=WBNB';
+const DEXSCREENER_SEARCH_SOL_URL = 'https://api.dexscreener.com/latest/dex/search?q=pumpswap';
+const DEXSCREENER_SEARCH_BSC_URL = 'https://api.dexscreener.com/latest/dex/search?q=four';
 const DEXSCREENER_TOKENS_URL = 'https://api.dexscreener.com/latest/dex/tokens';
 const RUGCHECK_BASE_URL = 'https://api.rugcheck.xyz/v1/tokens';
 const GOPLUS_BSC_URL = 'https://api.gopluslabs.io/api/v1/token_security/56';
@@ -469,6 +470,7 @@ function mergePairsForChain(pairs, targetChain, boostMap, targetMap) {
   }
 }
 
+// Single HTTP request for up to 30 addresses (NO loop)
 async function fetchPairsBatchSingleCall(addresses, targetChain, boostMap) {
   const resultMap = new Map();
   try {
@@ -485,7 +487,7 @@ async function fetchPairsBatchSingleCall(addresses, targetChain, boostMap) {
   return resultMap;
 }
 
-async function fetchTrendingCandidatesForChain(chain, boostsData) {
+async function fetchTrendingCandidatesForChain(chain, profilesData, boostsData) {
   const pairsMap = new Map();
   const boostMap = new Map();
 
@@ -498,7 +500,21 @@ async function fetchTrendingCandidatesForChain(chain, boostsData) {
       return true;
     };
 
-    const priorityAddresses = new Map(); // key -> address
+    const priorityAddresses = new Map(); // key -> address (from latest profiles & boosts)
+
+    // 1. Collect newest token profiles first (contains brand-new launches)
+    if (Array.isArray(profilesData)) {
+      for (const item of profilesData) {
+        if (String(item?.chainId || '').toLowerCase() !== chain || !item?.tokenAddress) continue;
+        const addr = String(item.tokenAddress).trim();
+        const key = getContractKey(chain, addr);
+        if (isEligible(key) && !priorityAddresses.has(key)) {
+          priorityAddresses.set(key, addr);
+        }
+      }
+    }
+
+    // 2. Collect latest boosted tokens
     if (Array.isArray(boostsData)) {
       for (const item of boostsData) {
         if (String(item?.chainId || '').toLowerCase() !== chain || !item?.tokenAddress) continue;
@@ -513,10 +529,13 @@ async function fetchTrendingCandidatesForChain(chain, boostsData) {
       }
     }
 
+    // 3. Search fresh DEX pairs: q=pumpswap (Solana) or q=four (BSC)
     const searchUrl = chain === 'solana' ? DEXSCREENER_SEARCH_SOL_URL : DEXSCREENER_SEARCH_BSC_URL;
     const searchData = await dexScreenerGet(searchUrl);
-    const searchPairs = Array.isArray(searchData?.pairs) ? searchData.pairs : [];
+    const searchPairs = Array.isArray(searchData?.pairs) ? [...searchData.pairs] : [];
 
+    // Sort search pairs newest-created first before adding to batch/map
+    searchPairs.sort((a, b) => (Number(b?.pairCreatedAt) || 0) - (Number(a?.pairCreatedAt) || 0));
     mergePairsForChain(searchPairs, chain, boostMap, pairsMap);
 
     const batchList = [...priorityAddresses.values()];
@@ -531,6 +550,7 @@ async function fetchTrendingCandidatesForChain(chain, boostsData) {
       }
     }
 
+    // 4. Single batched tokens request (up to 30 addresses) to fetch/refresh full pair metrics
     if (batchList.length > 0) {
       const freshBatch = await fetchPairsBatchSingleCall(batchList, chain, boostMap);
       for (const [k, v] of freshBatch.entries()) {
@@ -549,7 +569,6 @@ async function fetchTrendingCandidatesForChain(chain, boostsData) {
 // ==========================================
 async function checkSolanaSafetyAndLive(candidate) {
   try {
-    // 1. RugCheck: reject only if any risk has level "danger"
     const res = await axios
       .get(`${RUGCHECK_BASE_URL}/${candidate.address}/report/summary`, {
         headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
@@ -566,7 +585,6 @@ async function checkSolanaSafetyAndLive(candidate) {
       };
     }
 
-    // 2. Confirm live Chainstack Solana WSS slot/activity
     let networkStatus = 'WSS Reconnecting';
     if (solWsReady) {
       const slot = await solWssRpc('getSlot');
@@ -588,7 +606,6 @@ async function checkBscSafetyAndLive(candidate) {
   try {
     const addrLower = candidate.address.toLowerCase();
 
-    // 1. GoPlus: reject if confirmed honeypot (is_honeypot === "1")
     const res = await axios
       .get(`${GOPLUS_BSC_URL}?contract_addresses=${addrLower}`, {
         headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
@@ -604,7 +621,6 @@ async function checkBscSafetyAndLive(candidate) {
     const securityLabel =
       sec?.is_honeypot === '0' ? 'GoPlus Safe ✅ (Not Honeypot)' : 'GoPlus Unflagged ✅';
 
-    // 2. Confirm live Chainstack BSC WSS block/activity
     let networkStatus = 'WSS Reconnecting';
     if (bscProvider && bscWsReady) {
       const block = await bscProvider.getBlockNumber().catch(() => null);
@@ -645,7 +661,7 @@ async function sendTelegramAlert(candidate, safetyInfo) {
         `<a href="https://gmgn.ai/sol/token/${ca}">GMGN</a>`
       : `<a href="https://four.meme/token/${ca}">Four.meme</a> • ` +
         `<a href="https://dexscreener.com/bsc/${ca}">DexScreener</a> • ` +
-        `<a href="https://gmgn.ai/bsc/token/${ca}">GMGN (BSC)</a>`;
+        `<a href="https://gmgn.ai/bsc/token/${ca}">GMGN</a>`;
 
     const message = [
       header,
@@ -677,7 +693,7 @@ async function sendTelegramAlert(candidate, safetyInfo) {
 
     const messageId = response?.data?.result?.message_id || null;
     console.log(
-      `✅ [${candidate.chain.toUpperCase()}] BACKUP ALERT SENT: $${candidate.symbol} (${ca}) | Vol 1h: ${formatUsd(candidate.volumeH1)} [msg_id: ${messageId}]`
+      `✅ [${candidate.chain.toUpperCase()}] BACKUP ALERT SENT: $${candidate.symbol} (${ca}) | Age: ${candidate.ageMinutes.toFixed(1)}m | Vol 1h: ${formatUsd(candidate.volumeH1)} [msg_id: ${messageId}]`
     );
     return messageId;
   } catch (err) {
@@ -722,7 +738,6 @@ async function sendMultiplierReply(tracker, multiplier, currentMC) {
 }
 
 async function checkAllMultipliers() {
-  // Never contact DexScreener when there are no tracked tokens
   if (trackedTokens.size === 0 || isCheckingMultipliers) return;
   isCheckingMultipliers = true;
 
@@ -797,9 +812,15 @@ async function checkAllMultipliers() {
 // ==========================================
 function filterAndRankTrendingPairs(pairsMap) {
   const now = Date.now();
+
+  // Sort ALL returned pairs by newest created first (b.pairCreatedAt - a.pairCreatedAt) BEFORE applying 10m-50m age filter
+  const newestPairsFirst = [...pairsMap.values()].sort(
+    (a, b) => (b.pairCreatedAt || 0) - (a.pairCreatedAt || 0)
+  );
+
   const qualified = [];
 
-  for (const pair of pairsMap.values()) {
+  for (const pair of newestPairsFirst) {
     if (alertedContracts.has(pair.key)) continue;
 
     const rejectedAt = rejectedCache.get(pair.key);
@@ -819,25 +840,32 @@ function filterAndRankTrendingPairs(pairsMap) {
     });
   }
 
-  // Sort descending by highest 1h volume & trend rank
+  // Among qualified 10m-50m tokens, pick #1 by highest 1h volume & trend rank
   qualified.sort((a, b) => b.trendRankScore - a.trendRankScore || b.volumeH1 - a.volumeH1);
-  return qualified;
+  return { qualified, newestPairsFirst };
 }
 
-async function processChainCycle(chain, boostsData) {
-  const pairsMap = await fetchTrendingCandidatesForChain(chain, boostsData);
-  const ranked = filterAndRankTrendingPairs(pairsMap);
+async function processChainCycle(chain, profilesData, boostsData) {
+  const pairsMap = await fetchTrendingCandidatesForChain(chain, profilesData, boostsData);
+  const { qualified, newestPairsFirst } = filterAndRankTrendingPairs(pairsMap);
 
-  if (ranked.length === 0) {
-    console.log(`🔎 [${chain.toUpperCase()}] Scanned ${pairsMap.size} pairs: 0 passed 10m-50m filter.`);
+  if (qualified.length === 0) {
+    const newestWithTs = newestPairsFirst.find((p) => p.pairCreatedAt > 0);
+    const newestAgeInfo = newestWithTs
+      ? `Newest: $${newestWithTs.symbol} (${((Date.now() - newestWithTs.pairCreatedAt) / 60000).toFixed(1)}m)`
+      : 'No timestamped pairs';
+
+    console.log(
+      `🔎 [${chain.toUpperCase()}] Scanned ${pairsMap.size} pairs: 0 passed 10m-50m filter (${newestAgeInfo}).`
+    );
     return false;
   }
 
   console.log(
-    `🎯 [${chain.toUpperCase()}] Found ${ranked.length} trending candidates. Checking #1 safety...`
+    `🎯 [${chain.toUpperCase()}] Found ${qualified.length} trending candidates (10m-50m). Checking #1 safety...`
   );
 
-  for (const candidate of ranked) {
+  for (const candidate of qualified) {
     const safetyInfo =
       chain === 'solana'
         ? await checkSolanaSafetyAndLive(candidate)
@@ -902,7 +930,8 @@ async function scanDualChainTrending() {
       return;
     }
 
-    // Fetch boosts once for whichever chain(s) are eligible
+    // Fetch newest profiles & boosts once per cycle
+    const profilesData = await dexScreenerGet(DEXSCREENER_PROFILES_URL);
     const boostsData = await dexScreenerGet(DEXSCREENER_BOOSTS_URL);
 
     // Strictly alternate priority order
@@ -912,9 +941,8 @@ async function scanDualChainTrending() {
       if (chain === 'solana' && !canPostSolana()) continue;
       if (chain === 'bsc' && !canPostBsc()) continue;
 
-      const alerted = await processChainCycle(chain, boostsData);
+      const alerted = await processChainCycle(chain, profilesData, boostsData);
       if (alerted) {
-        // Posted 1 alert: strictly enforce 10m global gap before the other chain can post
         break;
       }
     }
@@ -983,7 +1011,6 @@ process.on('unhandledRejection', (reason) => {
 
 try {
   const server = http.createServer((req, res) => {
-    const now = Date.now();
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
@@ -1016,7 +1043,7 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting Dual-Chain Backup Sniper (Solana <-> BSC alternating every 10m)...');
+    console.log('🚀 Starting Dual-Chain Backup Sniper (Profiles+Boosts+pumpswap/four | 10m-50m)...');
     startMemoryCleanup();
     connectSolanaWss();
     await connectBscWss();

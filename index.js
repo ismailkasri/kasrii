@@ -43,8 +43,8 @@ const GOPLUS_BSC_URL = 'https://api.gopluslabs.io/api/v1/token_security/56';
 const WBNB_LOWER = '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c';
 const SOL_MINT = 'So11111111111111111111111111111111111111112';
 
-// Flexible Backup Trending Filter (5m - 60m)
-const MIN_AGE_MINUTES = 5;
+// Backup Trending Filter (Exclusive 40m - 60m Window)
+const MIN_AGE_MINUTES = 40;
 const MAX_AGE_MINUTES = 60;
 const MIN_LIQUIDITY_USD = 3000;
 const MIN_H1_BUYS = 50;
@@ -587,17 +587,14 @@ async function checkSolanaSafetyAndLive(candidate) {
       };
     }
 
-    let networkStatus = 'WSS Reconnecting';
     if (solWsReady) {
       const slot = await solWssRpc('getSlot');
       if (Number.isFinite(slot)) solLatestSlot = slot;
-      networkStatus = `Slot #${solLatestSlot} ⚡`;
     }
 
     return {
       passed: true,
       securityLabel: 'RugCheck Safe ✅ (No Danger)',
-      networkStatus,
     };
   } catch (err) {
     return { passed: false, reason: `Solana security error: ${err.message}` };
@@ -623,17 +620,14 @@ async function checkBscSafetyAndLive(candidate) {
     const securityLabel =
       sec?.is_honeypot === '0' ? 'GoPlus Safe ✅ (Not Honeypot)' : 'GoPlus Unflagged ✅';
 
-    let networkStatus = 'WSS Reconnecting';
     if (bscProvider && bscWsReady) {
       const block = await bscProvider.getBlockNumber().catch(() => null);
       if (Number.isFinite(block)) bscLatestBlock = block;
-      networkStatus = `Block #${bscLatestBlock} ⚡`;
     }
 
     return {
       passed: true,
       securityLabel,
-      networkStatus,
     };
   } catch (err) {
     return { passed: false, reason: `BSC security error: ${err.message}` };
@@ -674,7 +668,6 @@ async function sendTelegramAlert(candidate, safetyInfo) {
       `📊 <b>1h Buys/Sells:</b> <code>${candidate.buysH1}/${candidate.sellsH1}</code> (<code>${buyPct.toFixed(0)}% Buys</code>)`,
       ``,
       `🛡 <b>Security:</b> <code>${escapeHtml(safetyInfo.securityLabel)}</code>`,
-      `📡 <b>Chainstack WSS:</b> <code>${escapeHtml(safetyInfo.networkStatus)}</code>`,
       ``,
       `📋 <b>CA:</b> <code>${ca}</code>`,
       ``,
@@ -850,7 +843,13 @@ function filterAndRankTrendingPairs(pairsMap) {
     });
   }
 
-  qualified.sort((a, b) => b.volumeH1 - a.volumeH1 || b.buysH1 - a.buysH1);
+  // Pick strongest token by highest 1h volume, then boost/trend score, then market cap
+  qualified.sort(
+    (a, b) =>
+      b.volumeH1 - a.volumeH1 ||
+      (b.boostScore || 0) - (a.boostScore || 0) ||
+      b.marketCapUsd - a.marketCapUsd
+  );
   return { qualified, newestPairsFirst };
 }
 
@@ -865,13 +864,13 @@ async function processChainCycle(chain, profilesData, boostsData) {
       : 'No timestamped pairs';
 
     console.log(
-      `🔎 [${chain.toUpperCase()}] Scanned ${pairsMap.size} pairs: 0 passed 5m-60m filter (${newestAgeInfo}).`
+      `🔎 [${chain.toUpperCase()}] Scanned ${pairsMap.size} pairs: 0 passed 40m-60m filter (${newestAgeInfo}).`
     );
     return false;
   }
 
   console.log(
-    `🎯 [${chain.toUpperCase()}] Found ${qualified.length} qualified candidates (5m-60m). Checking #1 highest volume safety...`
+    `🎯 [${chain.toUpperCase()}] Found ${qualified.length} qualified candidates (40m-60m). Checking #1 highest volume safety...`
   );
 
   for (const candidate of qualified) {
@@ -1050,7 +1049,7 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting Dual-Chain Backup Sniper (IPv4 enforced | 5m-60m | >=$3K liq | >=50 buys | >=$10K vol)...');
+    console.log('🚀 Starting Dual-Chain Backup Sniper (IPv4 enforced | 40m-60m | >=$3K liq | >=50 buys | >=$10K vol)...');
     startMemoryCleanup();
     connectSolanaWss();
     await connectBscWss();
